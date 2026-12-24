@@ -315,29 +315,51 @@ def render_question(q, number, total):
     return _png(im)
 
 
+# (eng kam IQ, daraja nomi, emoji, rang)
+LEVELS = [(130, "Geniy", "🏆", "#ffd166"), (115, "Juda aqlli", "🔥", "#5ee0b5"),
+          (100, "O'rtachadan yuqori", "💪", "#7fb2ff"), (85, "O'rtacha", "👍", "#b9a5ff"),
+          (0, "Izlanuvchi", "🌱", "#ffa98a")]
+
+
+def level(iq):
+    return next(x[1:] for x in LEVELS if iq >= x[0])
+
+
 def render_result(name, iq, right, total, bot_name):
-    W, H = 1080, 1080
-    im = Image.new("RGB", (W * K, H * K), "#1c2340")
+    S, white, soft, track = 1080, "#ffffff", "#aeb8f5", "#343d6b"
+    label, _, color = level(iq)
+    label = label.upper()
+    im = Image.new("RGB", (S * K, S * K), INK)
     d = ImageDraw.Draw(im)
 
-    def text(y, s, size, fill):
-        f = _font(size)
-        while d.textlength(s, font=f) > (W - 120) * K and size > 16:
+    def text(x, y, s, size, fill, width=920):
+        while d.textlength(s, font=_font(size)) > width * K and size > 18:
             size -= 2
-            f = _font(size)
-        d.text((W / 2 * K, y * K), s, font=f, fill=fill, anchor="mm")
-    text(130, name or "Natijam", 54, "#ffffff")
-    text(260, "Taxminiy IQ", 44, "#aeb8f5")
-    text(440, str(iq), 260, "#ffffff")
-    x0, x1, y = 140, W - 140, 680
-    d.rounded_rectangle([v * K for v in (x0, y - 7, x1, y + 7)], 7 * K, fill="#3a4478")
+        d.text((x * K, y * K), s, font=_font(size), fill=fill, anchor="mm")
+    text(540, 115, name or "Natijam", 60, white)
+    text(540, 200, "Sizning IQ darajangiz", 38, soft)
 
-    def px(v):
-        return x0 + (x1 - x0) * (v - 70) / 75
-    d.rounded_rectangle([v * K for v in (px(85), y - 7, px(115), y + 7)], 7 * K, fill="#7f8df0")
-    d.ellipse([v * K for v in (px(iq) - 20, y - 20, px(iq) + 20, y + 20)], fill="#ffd166")
-    for v in (70, 85, 100, 115, 130, 145):
-        d.text((px(v) * K, (y + 52) * K), str(v), font=_font(28), fill="#aeb8f5", anchor="mm")
-    text(850, f"To'g'ri javoblar: {right}/{total}", 44, "#ffffff")
-    text(955, f"@{bot_name}", 40, "#ffd166")
+    cx, cy, r, w, a0, a1 = 540, 505, 235, 30, 135, 405
+    end = a0 + (a1 - a0) * (min(145, max(70, iq)) - 70) / 75
+    box = [v * K for v in (cx - r, cy - r, cx + r, cy + r)]
+
+    def dot(angle, fill, radius=w / 2):
+        x = cx + (r - w / 2) * math.cos(math.radians(angle))
+        y = cy + (r - w / 2) * math.sin(math.radians(angle))
+        d.ellipse([v * K for v in (x - radius, y - radius, x + radius, y + radius)], fill=fill)
+    d.arc(box, a0, a1, fill=track, width=w * K)
+    dot(a1, track)
+    d.arc(box, a0, end, fill=color, width=w * K)
+    dot(a0, color)
+    dot(end, white, 25)
+    dot(end, color, 15)
+    text(cx, cy, str(iq), 150, white, 340)
+    text(cx - 160, cy + 218, "70", 26, soft)
+    text(cx + 160, cy + 218, "145", 26, soft)
+
+    half = d.textlength(label, font=_font(50)) / K / 2 + 50
+    d.rounded_rectangle([v * K for v in (540 - half, 785, 540 + half, 875)], 45 * K, fill=color)
+    text(540, 830, label, 50, INK)
+    text(540, 935, f"Olgan bali: {right}/{total}", 42, white)
+    text(540, 1015, f"@{bot_name}", 32, soft)
     return _png(im)

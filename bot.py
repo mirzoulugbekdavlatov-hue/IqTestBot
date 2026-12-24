@@ -6,6 +6,7 @@ import os
 import secrets
 import sqlite3
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from statistics import NormalDist
 from urllib.parse import quote
@@ -14,7 +15,9 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import CommandStart
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton as Btn,
-                           InlineKeyboardMarkup, InputMediaPhoto, Message)
+                           InlineKeyboardMarkup, InlineQuery, InlineQueryResultCachedPhoto,
+                           InlineQueryResultsButton, InputMediaPhoto, Message,
+                           SwitchInlineQueryChosenChat)
 
 import puzzles
 
@@ -30,7 +33,9 @@ NOTE = "ℹ️ <i>Bu sizning taxminiy IQ darajangiz, rasmiy natija emas.</i>"
 dp = Dispatcher()
 db = sqlite3.connect(os.getenv("DB_PATH", "results.db"))
 db.execute("CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, user_id INTEGER, raw REAL, "
-           "iq INTEGER, correct INTEGER, created INTEGER)")
+           "iq INTEGER, correct INTEGER, created INTEGER, file_id TEXT)")
+if "file_id" not in [c[1] for c in db.execute("PRAGMA table_info(results)")]:   # eski baza uchun
+    db.execute("ALTER TABLE results ADD COLUMN file_id TEXT")
 db.commit()
 
 
@@ -73,14 +78,15 @@ def estimate_iq(raw, others):
     return round(min(145, max(70, iq)))
 
 
-def comment(iq):
-    if iq >= 130:
-        return "🏆 Juda yuqori natija!"
-    if iq >= 115:
-        return "🔥 O'rtachadan yuqori, zo'r!"
-    if iq >= 85:
-        return "👍 Ko'pchilik odamlar shu oraliqda."
-    return "🙂 Bu safar qiyin keldi. Tinch joyda yana urinib ko'ring."
+def card_name(name):
+    """Rasm shriftida bor harflargina qoladi (emoji va bezakli belgilar chiqarib tashlanadi)."""
+    name = unicodedata.normalize("NFKC", name)
+    name = "".join(ch for ch in name if ord(ch) < 0x530 and (ch.isalpha() or ch in " '-.’‘"))
+    return " ".join(name.split())[:32]
+
+
+def share_text(iq):
+    return f"🧠 Mening taxminiy IQ darajam: {iq} ({puzzles.level(iq)[0]}). Seniki nechchi?"
 
 
 def start_keyboard(text="🧠 Testni boshlash"):
@@ -124,7 +130,7 @@ async def on_go(c: CallbackQuery, bot: Bot):
         old.open = False
         if old.timer:
             old.timer.cancel()
-    s = Session(secrets.token_hex(4), c.from_user.first_name, [], shown=time.monotonic())
+    s = Session(secrets.token_hex(4), c.from_user.full_name, [], shown=time.monotonic())
     sessions[uid] = s
     s.questions = await asyncio.to_thread(puzzles.make_test)
     await advance(bot, uid, s)
@@ -205,24 +211,47 @@ async def finish(bot, uid, s):
         del sessions[uid]
     others = first_scores(uid)
     iq, total = estimate_iq(s.raw, others), len(s.questions)
-    db.execute("INSERT INTO results(user_id, raw, iq, correct, created) VALUES(?,?,?,?,?)",
-               (uid, s.raw, iq, s.correct, int(time.time())))
+    label, emoji, _ = puzzles.level(iq)
+    row = db.execute("INSERT INTO results(user_id, raw, iq, correct, created) VALUES(?,?,?,?,?)",
+                     (uid, s.raw, iq, s.correct, int(time.time()))).lastrowid
     db.commit()
     me = await bot.me()
-    text = f"<b>{html.escape(s.name)}, natijangiz: {iq}</b>\n{comment(iq)}\n\n✅ To'g'ri javoblar: {s.correct}/{total}"
+    text = (f"<b>{html.escape(s.name)}, natijangiz: {iq}</b>\n{emoji} Daraja: <b>{label}</b>\n\n"
+            f"✅ To'g'ri javoblar: {s.correct}/{total}")
     if len(others) >= PERCENT_FROM:
         better = round(100 * sum(x < s.raw for x in others) / len(others))
         text += f"\n📊 Ishtirokchilarning {better} foizidan yaxshiroq"
     text += "\n📏 O'rtacha: 100, ko'pchilik: 85–115\n\n" + NOTE
-    link = f"https://t.me/{me.username}"
-    share = f"https://t.me/share/url?url={quote(link)}&text=" + quote(f"Mening taxminiy IQ'im {iq} chiqdi 🧠 Seniki nechchi?")
-    kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="📤 Do'stingni sinab ko'r", url=share)],
-                                               [Btn(text="🔄 Yana urinish", callback_data="go")]])
-    name = "".join(ch for ch in s.name if ch.isalpha() or ch in " '-.")[:30].strip()
-    card = BufferedInputFile(await asyncio.to_thread(puzzles.render_result, name, iq, s.correct, total, me.username),
-                             "natija.png")
+    if me.supports_inline_queries:   # rasm bilan ulashish
+        share = Btn(text="📤 Do'stimga yuborish", switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
+            query=str(row), allow_user_chats=True, allow_group_chats=True, allow_channel_chats=True))
+    else:                            # BotFather'da Inline Mode yoqilmagan: faqat matn va havola
+        share = Btn(text="📤 Do'stimga yuborish", url="https://t.me/share/url?url=" +
+                    quote(f"https://t.me/{me.username}") + "&text=" + quote(share_text(iq)))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[share], [Btn(text="🔄 Yana urinish", callback_data="go")]])
+    card = BufferedInputFile(await asyncio.to_thread(puzzles.render_result, card_name(s.name), iq, s.correct, total,
+                                                     me.username), "natija.png")
     await call(lambda: bot.edit_message_reply_markup(chat_id=uid, message_id=s.message.message_id, reply_markup=None))
-    await call(lambda: bot.send_photo(uid, card, caption=text, parse_mode="HTML", reply_markup=kb))
+    sent = await call(lambda: bot.send_photo(uid, card, caption=text, parse_mode="HTML", reply_markup=kb))
+    db.execute("UPDATE results SET file_id = ? WHERE id = ?", (sent.photo[-1].file_id, row))
+    db.commit()
+
+
+@dp.inline_query()
+async def on_share(q: InlineQuery, bot: Bot):
+    """Odam do'stini tanlagach, o'zining natija kartasi chiqadi (birovniki emas)."""
+    wanted = int(q.query) if q.query.isdecimal() and len(q.query) < 16 else 0
+    found = db.execute("SELECT id, iq, file_id FROM results WHERE user_id = ? AND file_id IS NOT NULL "
+                       "ORDER BY id = ? DESC, id DESC LIMIT 1", (q.from_user.id, wanted)).fetchone()
+    if not found:
+        await q.answer([], cache_time=0, is_personal=True,
+                       button=InlineQueryResultsButton(text="🧠 Avval testni ishlang", start_parameter="test"))
+        return
+    row, iq, file_id = found
+    link = f"https://t.me/{(await bot.me()).username}?start=dost"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🧠 Men ham sinab ko'raman", url=link)]])
+    await q.answer([InlineQueryResultCachedPhoto(id=str(row), photo_file_id=file_id, caption=share_text(iq),
+                                                 reply_markup=kb)], cache_time=0, is_personal=True)
 
 
 @dp.message()
