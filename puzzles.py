@@ -322,11 +322,23 @@ LEVELS = [(130, "Geniy", "🏆", "#ffd166"), (115, "Juda aqlli", "🔥", "#5ee0b
           (0, "Izlanuvchi", "🌱", "#ffa98a")]
 
 
+# (eng kam IQ, rasmdagi nom, xabar): ball kimnikiga eng yaqin. Eynshteyn - hazil, u test topshirmagan.
+HEROES = [(136, "Eynshteyn", "🤯 Wow! Natijangiz Eynshteynnikiga o'xsharkan!"),
+          (128, "Kasparov", "♟ Zo'r! Natijangiz shaxmat chempioni Garri Kasparovniki kabi ekan!"),
+          (122, "Feynman", "🤩 Natijangiz Nobel mukofoti sohibi Richard Feynmanniki kabi ekan!"),
+          (101, "Kennedi", "😎 Natijangiz AQSH prezidenti Jon Kennediniki kabi ekan!"),
+          (0, "Muhammad Ali", "😄 Natijangiz boks afsonasi Muhammad Aliniki kabi ekan!")]
+
+
+def hero(iq):
+    return next(x[1:] for x in HEROES if iq >= x[0])
+
+
 def level(iq):
     return next(x[1:] for x in LEVELS if iq >= x[0])
 
 
-def render_result(name, iq, right, total, bot_name, story=False):
+def render_result(name, iq, bot_name, story=False):
     """Natija kartasi: 1080x1080, story uchun 1080x1920."""
     S, H, top = 1080, 1920 if story else 1080, 520 if story else 0
     white, soft, track = "#ffffff", "#aeb8f5", "#343d6b"
@@ -366,6 +378,6 @@ def render_result(name, iq, right, total, bot_name, story=False):
     half = d.textlength(label, font=_font(50)) / K / 2 + 50
     d.rounded_rectangle([v * K for v in (540 - half, 785 + top, 540 + half, 875 + top)], 45 * K, fill=color)
     text(540, 830, label, 50, INK)
-    text(540, 935, f"Olgan bali: {right}/{total}", 42, white)
+    text(540, 935, f"{hero(iq)[0]} darajasi", 44, white)
     text(540, 1015, f"@{bot_name}", 32, soft)
     return _png(im)

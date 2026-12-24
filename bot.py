@@ -19,8 +19,8 @@ from urllib.parse import quote
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-from aiogram.filters import CommandObject, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton as Btn,
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (BufferedInputFile, CallbackQuery, ForceReply, FSInputFile, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup, InlineQuery, InlineQueryResultCachedPhoto,
                            InlineQueryResultsButton, InputMediaPhoto, Message, WebAppInfo,
                            SwitchInlineQueryChosenChat)
@@ -68,6 +68,7 @@ db.execute("CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, user_id I
 for col in ("file_id", "name", "token", "seed"):            # eski bazaga yangi ustunlar
     if col not in [c[1] for c in db.execute("PRAGMA table_info(results)")]:
         db.execute(f"ALTER TABLE results ADD COLUMN {col} TEXT")
+db.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, name TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS duels(token TEXT, user_id INTEGER, PRIMARY KEY(token, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
 db.commit()
@@ -91,6 +92,7 @@ class Session:
 
 
 sessions: dict[int, Session] = {}
+waiting_name: dict[int, str | None] = {}   # ismi kutilayotganlar: bellashuv kodi, None - faqat ism almashtirish
 
 
 def first_scores(exclude):
@@ -116,9 +118,9 @@ def estimate_iq(raw, others):
 
 def card_name(name):
     """Rasm shriftida bor harflargina qoladi (emoji va bezakli belgilar chiqarib tashlanadi)."""
-    name = unicodedata.normalize("NFKC", name)
+    name = unicodedata.normalize("NFKC", name.replace("`", "'").replace("´", "'"))
     name = "".join(ch for ch in name if ord(ch) < 0x530 and (ch.isalpha() or ch in " '-.’‘"))
-    return " ".join(name.split())[:32]
+    return " ".join(w[:1].upper() + w[1:] for w in name.split())[:40].strip()
 
 
 def share_text(iq):
@@ -202,6 +204,7 @@ async def call(make):
 async def cmd_start(m: Message, bot: Bot, command: CommandObject):
     token = command.args[2:] if (command.args or "").startswith("d_") else ""
     owner = duel_owner(token, m.from_user.id)
+    waiting_name.pop(m.from_user.id, None)
     if owner:
         kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="⚔️ Bellashuvni boshlash", callback_data=f"go:{token}")]])
         await send_logo(bot, m.chat.id, parse_mode="HTML", reply_markup=kb, caption=(
@@ -243,6 +246,45 @@ async def on_go(c: CallbackQuery, bot: Bot):
             reply_markup=kb))
         return
     await c.answer()
+    if saved_name(uid):
+        await begin(bot, uid, token)
+    else:
+        await ask_name(bot, uid, token)
+
+
+def saved_name(uid):
+    row = db.execute("SELECT name FROM users WHERE user_id = ?", (uid,)).fetchone()
+    return row[0] if row else ""
+
+
+async def ask_name(bot, uid, token, text="✍️ Ism va familiyangizni yozing.\nMasalan: Ali Valiyev"):
+    waiting_name[uid] = token
+    await call(lambda: bot.send_message(uid, text, reply_markup=ForceReply(input_field_placeholder="Ism Familiya")))
+
+
+@dp.message(Command("ism"))
+async def cmd_name(m: Message, bot: Bot):
+    await ask_name(bot, m.from_user.id, None)
+
+
+@dp.message(lambda m: m.from_user.id in waiting_name)
+async def on_name(m: Message, bot: Bot):
+    uid, name = m.from_user.id, card_name(m.text or "")
+    words = name.split()
+    if len(words) < 2 or any(sum(ch.isalpha() for ch in w) < 2 for w in words[:2]):
+        await ask_name(bot, uid, waiting_name[uid], "Ism va familiyangizni birga, harflar bilan yozing.\nMasalan: Ali Valiyev")
+        return
+    db.execute("INSERT OR REPLACE INTO users VALUES(?, ?)", (uid, name))
+    db.commit()
+    token = waiting_name.pop(uid)
+    if token is None:
+        await m.answer(f"✅ Saqlandi: {name}", reply_markup=start_keyboard())
+    else:
+        await begin(bot, uid, token)
+
+
+async def begin(bot, uid, token):
+    """Testni boshlaydi; token bo'lsa, bellashuvdagi o'sha savollar bilan."""
     owner = duel_owner(token, uid)
     old = sessions.get(uid)
     if old and time.monotonic() - old.shown < 3:
@@ -251,7 +293,7 @@ async def on_go(c: CallbackQuery, bot: Bot):
         old.open = False
         if old.timer:
             old.timer.cancel()
-    s = Session(secrets.token_hex(4), c.from_user.full_name, [], shown=time.monotonic(),
+    s = Session(secrets.token_hex(4), saved_name(uid), [], shown=time.monotonic(),
                 duel=token if owner else "", seed=int(owner[3]) if owner else secrets.randbits(48))
     sessions[uid] = s
     s.questions = await asyncio.to_thread(puzzles.make_test, random.Random(s.seed))
@@ -334,12 +376,12 @@ async def finish(bot, uid, s):
     others = first_scores(uid)
     iq, total = estimate_iq(s.raw, others), len(s.questions)
     label, emoji, _ = puzzles.level(iq)
-    name, token = card_name(s.name), secrets.token_urlsafe(16)
+    name, token = s.name, secrets.token_urlsafe(16)
     row = db.execute("INSERT INTO results(user_id, raw, iq, correct, created, name, token, seed) VALUES(?,?,?,?,?,?,?,?)",
                      (uid, s.raw, iq, s.correct, int(time.time()), name, token, str(s.seed))).lastrowid
     db.commit()
     me = await bot.me()
-    text = (f"<b>{html.escape(s.name)}, natijangiz: {iq}</b>\n{emoji} Daraja: <b>{label}</b>\n\n"
+    text = (f"🎉 <b>Tabriklaymiz, {html.escape(s.name)}!</b>\n{puzzles.hero(iq)[1]}\n\n🧠 Natijangiz: <b>{iq}</b>\n{emoji} Daraja: <b>{label}</b>\n\n"
             f"✅ To'g'ri javoblar: {s.correct}/{total}")
     if len(others) >= PERCENT_FROM:
         better = round(100 * sum(x < s.raw for x in others) / len(others))
@@ -349,7 +391,7 @@ async def finish(bot, uid, s):
         else Btn(text="📱 Storyga ulashish", callback_data=f"st:{row}")
     kb = InlineKeyboardMarkup(inline_keyboard=[[story], [share_button(row, me)],
                                                [Btn(text=RETRY, callback_data="go")]])
-    card = BufferedInputFile(await asyncio.to_thread(puzzles.render_result, name, iq, s.correct, total,
+    card = BufferedInputFile(await asyncio.to_thread(puzzles.render_result, name, iq,
                                                      me.username), "natija.png")
     await call(lambda: bot.edit_message_reply_markup(chat_id=uid, message_id=s.message.message_id, reply_markup=None))
     sent = await call(lambda: bot.send_photo(uid, card, caption=text, parse_mode="HTML", reply_markup=kb))
@@ -406,12 +448,12 @@ async def on_forward(c: CallbackQuery, bot: Bot):
 
 # ---------- story ----------
 def story_row(where, args):
-    return db.execute(f"SELECT name, iq, correct FROM results WHERE {where} AND token IS NOT NULL", args).fetchone()
+    return db.execute(f"SELECT name, iq FROM results WHERE {where} AND token IS NOT NULL", args).fetchone()
 
 
 async def story_image(bot, row):
-    name, iq, correct = row
-    return await asyncio.to_thread(puzzles.render_result, name, iq, correct, 10, (await bot.me()).username, True)
+    name, iq = row
+    return await asyncio.to_thread(puzzles.render_result, name, iq, (await bot.me()).username, True)
 
 
 @dp.callback_query(F.data.startswith("st:"))
