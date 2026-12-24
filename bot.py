@@ -20,9 +20,9 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, ForceReply, FSInputFile, InlineKeyboardButton as Btn,
+from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup, InlineQuery, InlineQueryResultCachedPhoto,
-                           InlineQueryResultsButton, InputMediaPhoto, Message, WebAppInfo,
+                           InlineQueryResultsButton, InputMediaPhoto, KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo,
                            SwitchInlineQueryChosenChat)
 
 import puzzles
@@ -38,7 +38,17 @@ DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
 DEFAULT_NAME = "Do'stingiz"
 CHANNEL = os.getenv("CHANNEL", "@IELTS_UlugbekDavlatov").strip()   # bo'sh bo'lsa, obuna so'ralmaydi
 SHARE = "⚔️ Do'stim bilan bellashish"
+GO, ABOUT = "🧠 IQ darajamni aniqlash", "📚 IQ haqida ma'lumot"
 RETRY = "🔄 Yana urinish"
+WELCOME = """🧠 <b>IQ darajangizni bilib oling!</b>
+
+• 10 ta rasmli savol, har safar yangi
+• Har savolga 30–60 soniya
+• Oxirida IQ natijangiz chiqadi
+
+Har rasmda bitta katak bo'sh. Qoidani toping va mos variantni tanlang.
+
+Boshlash uchun pastdagi tugmani bosing 👇"""
 INFO = """📚 <b>IQ haqida qisqacha</b>
 
 IQ mantiq va fikrlash tezligini o'lchaydi. O'rtacha ball 100, ko'pchilik odamlar 85–115 oralig'ida.
@@ -68,6 +78,8 @@ db.execute("CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, user_id I
 for col in ("file_id", "name", "token", "seed"):            # eski bazaga yangi ustunlar
     if col not in [c[1] for c in db.execute("PRAGMA table_info(results)")]:
         db.execute(f"ALTER TABLE results ADD COLUMN {col} TEXT")
+db.execute("CREATE TABLE IF NOT EXISTS shown(user_id INTEGER, message_id INTEGER, kind TEXT, "
+           "PRIMARY KEY(user_id, message_id))")
 db.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, name TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS duels(token TEXT, user_id INTEGER, PRIMARY KEY(token, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
@@ -127,9 +139,47 @@ def share_text(iq):
     return f"🧠 Mening taxminiy IQ darajam: {iq} ({puzzles.level(iq)[0]}). Seniki nechchi?"
 
 
-def start_keyboard(text="🧠 IQ darajamni aniqlash"):
-    return InlineKeyboardMarkup(inline_keyboard=[[Btn(text=text, callback_data="go")],
-                                                 [Btn(text="📚 IQ haqida ma'lumot", callback_data="info")]])
+# Yozish joyidagi doimiy tugmalar
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=GO)], [KeyboardButton(text=ABOUT)]],
+                           resize_keyboard=True, is_persistent=True)
+RETRY_KB = InlineKeyboardMarkup(inline_keyboard=[[Btn(text=RETRY, callback_data="go")]])
+
+# Chat toza turishi uchun yangi xabar chiqqach, eskisi o'chadi.
+# home - start xabari (o'chsa, pastdagi tugmalar ham yo'qoladi), result - oxirgi natija,
+# temp - savol yoki ko'rsatma, note - test paytidagi eslatma, extra - bellashuv va ulashish xabarlari
+DROPS = {"home": ("home", "temp", "note", "extra"), "temp": ("temp", "note", "extra"),
+         "result": ("result", "temp", "note"), "note": ("note",), "extra": ()}
+
+
+async def clear(bot, uid, kinds, keep=0):
+    if not kinds:
+        return
+    rows = db.execute(f"SELECT message_id FROM shown WHERE user_id = ? AND kind IN ({','.join('?' * len(kinds))}) "
+                      "AND message_id != ?", (uid, *kinds, keep)).fetchall()
+    for (mid,) in rows:
+        db.execute("DELETE FROM shown WHERE user_id = ? AND message_id = ?", (uid, mid))
+        try:
+            await call(lambda: bot.delete_message(uid, mid))
+        except TelegramAPIError:     # 48 soatdan eski yoki odam o'zi o'chirgan
+            pass
+    db.commit()
+
+
+async def show(bot, uid, kind, make):
+    """Xabarni yuboradi, keyin o'rnini bo'shatishi kerak bo'lgan eskilarini o'chiradi."""
+    sent = await call(make)
+    db.execute("INSERT OR REPLACE INTO shown VALUES(?, ?, ?)", (uid, sent.message_id, kind))
+    db.commit()
+    await clear(bot, uid, DROPS[kind], keep=sent.message_id)
+    return sent
+
+
+async def wipe(m):
+    """Odam yozgan xabarni o'chiradi."""
+    try:
+        await m.delete()
+    except TelegramAPIError:
+        pass
 
 
 def friend_keyboard(me, token):
@@ -168,14 +218,21 @@ def share_button(row, me):
     return Btn(text=SHARE, callback_data=f"fw:{row}")
 
 
-async def send_logo(bot, uid, **kw):
-    """Start rasmini yuboradi; birinchi safar yuklab, keyin Telegram'dagi nusxasini ishlatadi."""
+async def send_home(bot, uid):
+    """Start xabari. Rasm birinchi safar yuklanadi, keyin Telegram'dagi nusxasi ishlatiladi."""
     row = db.execute("SELECT value FROM settings WHERE key = 'invite'").fetchone()
     saved = row[0] if row else None
-    sent = await call(lambda: bot.send_photo(uid, saved or FSInputFile(puzzles.LOGO), **kw))
+    sent = await show(bot, uid, "home", lambda: bot.send_photo(
+        uid, saved or FSInputFile(puzzles.LOGO), caption=WELCOME, parse_mode="HTML", reply_markup=MENU))
     if not saved:
         db.execute("INSERT OR REPLACE INTO settings VALUES('invite', ?)", (sent.photo[-1].file_id,))
         db.commit()
+
+
+async def ensure_home(bot, uid):
+    """Eski foydalanuvchilarda ham pastdagi tugmalar chiqsin."""
+    if not db.execute("SELECT 1 FROM shown WHERE user_id = ? AND kind = 'home'", (uid,)).fetchone():
+        await send_home(bot, uid)
 
 
 def find_result(uid, wanted):
@@ -202,30 +259,70 @@ async def call(make):
 
 @dp.message(CommandStart())
 async def cmd_start(m: Message, bot: Bot, command: CommandObject):
+    uid = m.from_user.id
     token = command.args[2:] if (command.args or "").startswith("d_") else ""
-    owner = duel_owner(token, m.from_user.id)
-    waiting_name.pop(m.from_user.id, None)
+    owner = duel_owner(token, uid)
+    waiting_name.pop(uid, None)
+    s = sessions.pop(uid, None)      # /start ketayotgan testni to'xtatadi
+    if s:
+        s.open = False
+        if s.timer:
+            s.timer.cancel()
+    await send_home(bot, uid)
+    await wipe(m)
     if owner:
         kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="⚔️ Bellashuvni boshlash", callback_data=f"go:{token}")]])
-        await send_logo(bot, m.chat.id, parse_mode="HTML", reply_markup=kb, caption=(
+        await show(bot, uid, "temp", lambda: bot.send_message(uid, (
             f"⚔️ <b>{html.escape(owner[1] or DEFAULT_NAME)} sizni bellashuvga chaqirdi!</b>\n\n"
             f"Uning natijasi: <b>{owner[2]}</b>\n"
-            "Sizga ham o'sha 10 ta rasmli savol tushadi. Yuta olasizmi?"))
-        return
-    await send_logo(
-        bot, m.chat.id, parse_mode="HTML", reply_markup=start_keyboard(), caption=
-        "🧠 <b>IQ darajangizni bilib oling!</b>\n\n"
-        "• 10 ta rasmli savol, har safar yangi\n"
-        "• Har savolga 30–60 soniya\n"
-        "• Oxirida IQ natijangiz chiqadi\n\n"
-        "Har rasmda bitta katak bo'sh. Qoidani toping va mos variantni tanlang.")
+            "Sizga ham o'sha 10 ta rasmli savol tushadi. Yuta olasizmi?"), parse_mode="HTML", reply_markup=kb))
 
 
-@dp.callback_query(F.data == "info")
+async def busy_note(bot, uid):
+    await show(bot, uid, "note", lambda: bot.send_message(uid, "⏳ Test ketyapti. Avval savollarga javob bering 👆"))
+
+
+async def show_info(bot, uid):
+    waiting_name.pop(uid, None)
+    await show(bot, uid, "temp", lambda: bot.send_message(uid, INFO, parse_mode="HTML"))
+
+
+async def request_test(bot, uid, token):
+    """Obuna va ismni tekshirib, testni boshlaydi."""
+    if not await subscribed(bot, uid):
+        waiting_name.pop(uid, None)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [Btn(text="📢 Kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
+            [Btn(text="✅ Obuna bo'ldim, boshlash", callback_data=f"sub:{token}")]])
+        await show(bot, uid, "temp", lambda: bot.send_message(
+            uid, "📢 Testni boshlash uchun avval kanalimizga obuna bo'ling, keyin pastdagi tugmani bosing.",
+            reply_markup=kb))
+    elif saved_name(uid):
+        await begin(bot, uid, token)
+    else:
+        await ask_name(bot, uid, token)
+
+
+@dp.message(F.text.in_({GO, ABOUT}))
+async def on_menu(m: Message, bot: Bot):
+    uid = m.from_user.id
+    await wipe(m)
+    if uid in sessions:
+        await busy_note(bot, uid)
+    elif m.text == ABOUT:
+        await show_info(bot, uid)
+    else:
+        await request_test(bot, uid, "")
+
+
+@dp.callback_query(F.data == "info")     # eski xabarlardagi tugma
 async def on_info(c: CallbackQuery, bot: Bot):
+    if c.from_user.id in sessions:
+        await c.answer("Avval testni tugating.")
+        return
     await c.answer()
-    kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🧠 IQ darajamni aniqlash", callback_data="go")]])
-    await call(lambda: bot.send_message(c.from_user.id, INFO, parse_mode="HTML", reply_markup=kb))
+    await ensure_home(bot, c.from_user.id)
+    await show_info(bot, c.from_user.id)
 
 
 # "go" - boshlash, "sub" - "Obuna bo'ldim"; ikki nuqtadan keyin bellashuv kodi kelishi mumkin
@@ -233,23 +330,15 @@ async def on_info(c: CallbackQuery, bot: Bot):
 async def on_go(c: CallbackQuery, bot: Bot):
     action, _, token = c.data.partition(":")
     uid = c.from_user.id
-    if not await subscribed(bot, uid):
-        if action == "sub":
-            await c.answer("Hali obuna bo'lmagansiz. Avval kanalga a'zo bo'ling.", show_alert=True)
-            return
-        await c.answer()
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [Btn(text="📢 Kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
-            [Btn(text="✅ Obuna bo'ldim, boshlash", callback_data=f"sub:{token}")]])
-        await call(lambda: bot.send_message(
-            uid, "📢 Testni boshlash uchun avval kanalimizga obuna bo'ling, keyin pastdagi tugmani bosing.",
-            reply_markup=kb))
+    if uid in sessions:
+        await c.answer("Test ketyapti.")
+        return
+    if action == "sub" and not await subscribed(bot, uid):
+        await c.answer("Hali obuna bo'lmagansiz. Avval kanalga a'zo bo'ling.", show_alert=True)
         return
     await c.answer()
-    if saved_name(uid):
-        await begin(bot, uid, token)
-    else:
-        await ask_name(bot, uid, token)
+    await ensure_home(bot, uid)
+    await request_test(bot, uid, token)
 
 
 def saved_name(uid):
@@ -259,11 +348,15 @@ def saved_name(uid):
 
 async def ask_name(bot, uid, token, text="✍️ Ism va familiyangizni yozing.\nMasalan: Ali Valiyev"):
     waiting_name[uid] = token
-    await call(lambda: bot.send_message(uid, text, reply_markup=ForceReply(input_field_placeholder="Ism Familiya")))
+    await show(bot, uid, "temp", lambda: bot.send_message(uid, text))
 
 
 @dp.message(Command("ism"))
 async def cmd_name(m: Message, bot: Bot):
+    await wipe(m)
+    if m.from_user.id in sessions:
+        await busy_note(bot, m.from_user.id)
+        return
     await ask_name(bot, m.from_user.id, None)
 
 
@@ -271,6 +364,7 @@ async def cmd_name(m: Message, bot: Bot):
 async def on_name(m: Message, bot: Bot):
     uid, name = m.from_user.id, card_name(m.text or "")
     words = name.split()
+    await wipe(m)
     if len(words) < 2 or any(sum(ch.isalpha() for ch in w) < 2 for w in words[:2]):
         await ask_name(bot, uid, waiting_name[uid], "Ism va familiyangizni birga, harflar bilan yozing.\nMasalan: Ali Valiyev")
         return
@@ -278,21 +372,16 @@ async def on_name(m: Message, bot: Bot):
     db.commit()
     token = waiting_name.pop(uid)
     if token is None:
-        await m.answer(f"✅ Saqlandi: {name}", reply_markup=start_keyboard())
+        await show(bot, uid, "temp", lambda: bot.send_message(uid, f"✅ Saqlandi: {name}"))
     else:
         await begin(bot, uid, token)
 
 
 async def begin(bot, uid, token):
     """Testni boshlaydi; token bo'lsa, bellashuvdagi o'sha savollar bilan."""
-    owner = duel_owner(token, uid)
-    old = sessions.get(uid)
-    if old and time.monotonic() - old.shown < 3:
+    if uid in sessions:
         return                      # tugma ikki marta bosildi
-    if old:
-        old.open = False
-        if old.timer:
-            old.timer.cancel()
+    owner = duel_owner(token, uid)
     s = Session(secrets.token_hex(4), saved_name(uid), [], shown=time.monotonic(),
                 duel=token if owner else "", seed=int(owner[3]) if owner else secrets.randbits(48))
     sessions[uid] = s
@@ -305,7 +394,7 @@ async def on_answer(c: CallbackQuery, bot: Bot):
     _, sid, index, choice = c.data.split(":")
     s = sessions.get(c.from_user.id)
     if not s or s.id != sid:
-        await c.answer("Bu test tugagan. /start ni bosing.", show_alert=True)
+        await c.answer("Bu test tugagan. Yangisini boshlang.", show_alert=True)
         return
     if not s.open or s.index != int(index):
         await c.answer()
@@ -319,6 +408,7 @@ async def on_answer(c: CallbackQuery, bot: Bot):
         s.raw += WEIGHT[q.level] * (1 + .15 * left)
         s.correct += 1
     await c.answer("Qabul qilindi")
+    await clear(bot, c.from_user.id, ("note",))
     await advance(bot, c.from_user.id, s)
 
 
@@ -333,10 +423,8 @@ async def expire(bot, uid, s, index):
         # odam ketib qolgan: natija saqlanmaydi, shkala buzilmaydi
         del sessions[uid]
         try:
-            await call(lambda: bot.edit_message_reply_markup(chat_id=uid, message_id=s.message.message_id,
-                                                             reply_markup=None))
-            await call(lambda: bot.send_message(uid, "⏸ 3 ta savol javobsiz qoldi, test to'xtatildi.",
-                                                reply_markup=start_keyboard("🔄 Qaytadan boshlash")))
+            await show(bot, uid, "temp", lambda: bot.send_message(
+                uid, "⏸ 3 ta savol javobsiz qoldi, test to'xtatildi.", reply_markup=RETRY_KB))
         except TelegramAPIError as e:
             logging.warning("xabar yuborilmadi: %s", e)
 
@@ -353,19 +441,21 @@ async def advance(bot, uid, s, late=False):
         caption = ("⌛️ Vaqt tugadi, keyingisi.\n" if late else "") + \
             f"<b>Savol {s.index + 1}/{total}</b> · ⏱ {LIMIT[q.level]} soniya\n\"?\" o'rniga qaysi rasm mos?"
         kb = answer_keyboard(s)
+        if sessions.get(uid) is not s:
+            return                  # shu orada /start bosilgan
         if s.message is None:
-            s.message = await call(lambda: bot.send_photo(uid, photo, caption=caption, parse_mode="HTML",
-                                                          reply_markup=kb))
+            s.message = await show(bot, uid, "temp", lambda: bot.send_photo(
+                uid, photo, caption=caption, parse_mode="HTML", reply_markup=kb))
         else:
             media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
             await call(lambda: bot.edit_message_media(media=media, chat_id=uid, message_id=s.message.message_id,
                                                       reply_markup=kb))
         if sessions.get(uid) is not s:
-            return                  # shu orada yangi test boshlangan
+            return                  # shu orada /start bosilgan
         s.shown, s.open = time.monotonic(), True
         s.timer = asyncio.create_task(expire(bot, uid, s, s.index))
-    except TelegramAPIError as e:   # bot bloklangan, xabar o'chirilgan va h.k.
-        logging.warning("test to'xtadi: %s", e)
+    except Exception as e:          # bot bloklangan, xabar o'chirilgan va h.k.: test osilib qolmasin
+        logging.warning("test to'xtadi: %s", e, exc_info=not isinstance(e, TelegramAPIError))
         if sessions.get(uid) is s:
             del sessions[uid]
 
@@ -393,8 +483,7 @@ async def finish(bot, uid, s):
                                                [Btn(text=RETRY, callback_data="go")]])
     card = BufferedInputFile(await asyncio.to_thread(puzzles.render_result, name, iq,
                                                      me.username), "natija.png")
-    await call(lambda: bot.edit_message_reply_markup(chat_id=uid, message_id=s.message.message_id, reply_markup=None))
-    sent = await call(lambda: bot.send_photo(uid, card, caption=text, parse_mode="HTML", reply_markup=kb))
+    sent = await show(bot, uid, "result", lambda: bot.send_photo(uid, card, caption=text, parse_mode="HTML", reply_markup=kb))
     db.execute("UPDATE results SET file_id = ? WHERE id = ?", (sent.photo[-1].file_id, row))
     db.commit()
     if s.duel:
@@ -413,10 +502,10 @@ async def finish_duel(bot, uid, s, name, iq):
     def summary(rival, mine, theirs):
         head = "🏆 Siz yutdingiz!" if mine > theirs else "😅 Bu safar do'stingiz yutdi." if mine < theirs else "🤝 Durang!"
         return f"⚔️ <b>{head}</b>\n\nSiz: <b>{mine}</b>\n{html.escape(rival or DEFAULT_NAME)}: <b>{theirs}</b>"
-    await call(lambda: bot.send_message(uid, summary(owner_name, iq, owner_iq), parse_mode="HTML"))
-    again = InlineKeyboardMarkup(inline_keyboard=[[Btn(text=RETRY, callback_data="go")]])
-    await call(lambda: bot.send_message(owner_id, "Do'stingiz bellashuvni qabul qildi!\n\n" +
-                                        summary(name, owner_iq, iq), parse_mode="HTML", reply_markup=again))
+    await show(bot, uid, "extra", lambda: bot.send_message(uid, summary(owner_name, iq, owner_iq), parse_mode="HTML"))
+    await show(bot, owner_id, "extra", lambda: bot.send_message(
+        owner_id, "Do'stingiz bellashuvni qabul qildi!\n\n" + summary(name, owner_iq, iq), parse_mode="HTML",
+        reply_markup=RETRY_KB))
 
 
 @dp.inline_query()
@@ -442,8 +531,8 @@ async def on_forward(c: CallbackQuery, bot: Bot):
         return
     await c.answer()
     kb = friend_keyboard(await bot.me(), found[3])
-    await call(lambda: bot.send_photo(uid, found[2], caption=duel_text(found[1]), reply_markup=kb))
-    await call(lambda: bot.send_message(uid, "☝️ Shu xabarni do'stingizga uzating (Forward)."))
+    await show(bot, uid, "extra", lambda: bot.send_photo(uid, found[2], caption=duel_text(found[1]), reply_markup=kb))
+    await show(bot, uid, "extra", lambda: bot.send_message(uid, "☝️ Shu xabarni do'stingizga uzating (Forward)."))
 
 
 # ---------- story ----------
@@ -463,8 +552,8 @@ async def on_story(c: CallbackQuery, bot: Bot):
     row = story_row("id = ? AND user_id = ?", (int(c.data[3:]), c.from_user.id))
     if row:
         photo = BufferedInputFile(await story_image(bot, row), "story.png")
-        await call(lambda: bot.send_photo(c.from_user.id, photo,
-                                          caption="📱 Rasmni saqlab, Telegram yoki Instagram storyga qo'ying."))
+        await show(bot, c.from_user.id, "extra", lambda: bot.send_photo(
+            c.from_user.id, photo, caption="📱 Rasmni saqlab, Telegram yoki Instagram storyga qo'ying."))
 
 
 PAGE = """<!DOCTYPE html><html lang="uz"><head><meta charset="utf-8">
@@ -518,8 +607,12 @@ async def start_web(bot, port):
 
 
 @dp.message()
-async def other(m: Message):
-    await m.answer("Kerakli tugmani tanlang 👇", reply_markup=start_keyboard())
+async def other(m: Message, bot: Bot):
+    await wipe(m)
+    if m.from_user.id in sessions:
+        await busy_note(bot, m.from_user.id)
+    else:
+        await send_home(bot, m.from_user.id)
 
 
 async def main():
