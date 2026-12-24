@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 FONT = str(Path(__file__).with_name("font.ttf"))
+LOGO = str(Path(__file__).with_name("taklif.png"))
 INK, MID, BG, CARD, LINE, ACCENT = "#1c2340", "#a9b0cc", "#eef0f8", "#ffffff", "#c9cfe3", "#4b5bd6"
 K = 2  # silliq chiqishi uchun 2 baravar katta chizib, keyin kichraytiramiz
 
@@ -325,27 +326,32 @@ def level(iq):
     return next(x[1:] for x in LEVELS if iq >= x[0])
 
 
-def render_result(name, iq, right, total, bot_name):
-    S, white, soft, track = 1080, "#ffffff", "#aeb8f5", "#343d6b"
+def render_result(name, iq, right, total, bot_name, story=False):
+    """Natija kartasi: 1080x1080, story uchun 1080x1920."""
+    S, H, top = 1080, 1920 if story else 1080, 520 if story else 0
+    white, soft, track = "#ffffff", "#aeb8f5", "#343d6b"
     label, _, color = level(iq)
     label = label.upper()
-    im = Image.new("RGB", (S * K, S * K), INK)
+    im = Image.new("RGB", (S * K, H * K), INK)
+    if story:
+        logo = Image.open(LOGO).convert("RGB").resize((420 * K, 420 * K), Image.LANCZOS)
+        im.paste(logo, (330 * K, 150 * K))
     d = ImageDraw.Draw(im)
 
     def text(x, y, s, size, fill, width=920):
         while d.textlength(s, font=_font(size)) > width * K and size > 18:
             size -= 2
-        d.text((x * K, y * K), s, font=_font(size), fill=fill, anchor="mm")
+        d.text((x * K, (y + top) * K), s, font=_font(size), fill=fill, anchor="mm")
     text(540, 115, name or "Natijam", 60, white)
     text(540, 200, "Sizning IQ darajangiz", 38, soft)
 
     cx, cy, r, w, a0, a1 = 540, 505, 235, 30, 135, 405
     end = a0 + (a1 - a0) * (min(145, max(70, iq)) - 70) / 75
-    box = [v * K for v in (cx - r, cy - r, cx + r, cy + r)]
+    box = [v * K for v in (cx - r, cy - r + top, cx + r, cy + r + top)]
 
     def dot(angle, fill, radius=w / 2):
         x = cx + (r - w / 2) * math.cos(math.radians(angle))
-        y = cy + (r - w / 2) * math.sin(math.radians(angle))
+        y = top + cy + (r - w / 2) * math.sin(math.radians(angle))
         d.ellipse([v * K for v in (x - radius, y - radius, x + radius, y + radius)], fill=fill)
     d.arc(box, a0, a1, fill=track, width=w * K)
     dot(a1, track)
@@ -358,7 +364,7 @@ def render_result(name, iq, right, total, bot_name):
     text(cx + 160, cy + 218, "145", 26, soft)
 
     half = d.textlength(label, font=_font(50)) / K / 2 + 50
-    d.rounded_rectangle([v * K for v in (540 - half, 785, 540 + half, 875)], 45 * K, fill=color)
+    d.rounded_rectangle([v * K for v in (540 - half, 785 + top, 540 + half, 875 + top)], 45 * K, fill=color)
     text(540, 830, label, 50, INK)
     text(540, 935, f"Olgan bali: {right}/{total}", 42, white)
     text(540, 1015, f"@{bot_name}", 32, soft)
