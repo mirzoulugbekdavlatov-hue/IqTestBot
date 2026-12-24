@@ -1,5 +1,6 @@
 """IQ uslubidagi mantiq testi boti.
-Sozlama: BOT_TOKEN (majburiy), DB_PATH, CHANNEL (ixtiyoriy).
+Sozlama: BOT_TOKEN (majburiy), DB_PATH, CHANNEL,
+ADMIN_ID (statistika oluvchi, bir nechta bo'lsa vergul bilan) - ixtiyoriy.
 Kanal tekshiruvi ishlashi uchun bot CHANNEL kanalida admin bo'lishi kerak.
 Story tugmasi uchun Railway'da domen kerak (RAILWAY_PUBLIC_DOMAIN o'zi keladi)."""
 import asyncio
@@ -13,14 +14,16 @@ import sqlite3
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from statistics import NormalDist
 from urllib.parse import quote
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile, InlineKeyboardButton as Btn,
+from aiogram.types import (BotCommand, BotCommandScopeChat, BufferedInputFile, CallbackQuery, ChosenInlineResult,
+                           FSInputFile, InlineKeyboardButton as Btn,
                            InlineKeyboardMarkup, InlineQuery, InlineQueryResultCachedPhoto,
                            InlineQueryResultsButton, InputMediaPhoto, KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo,
                            SwitchInlineQueryChosenChat)
@@ -35,6 +38,9 @@ CALIBRATE_FROM = 300               # shuncha odamdan keyin IQ haqiqiy natijalarg
 # Boshlang'ich shkala (bal -> IQ). Bu taxmin, 300 kishidan keyin ishlatilmaydi.
 SCALE = [(0, 72), (3.5, 82), (11, 100), (16, 115), (20, 130), (23, 142)]
 DOMAIN = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+ADMINS = [int(x) for x in os.getenv("ADMIN_ID", "").replace(" ", "").split(",") if x.isdecimal()]
+REPORT_HOUR = 21                    # kunlik hisobot vaqti, Toshkent bo'yicha
+TASHKENT = timezone(timedelta(hours=5))
 DEFAULT_NAME = "Do'stingiz"
 CHANNEL = os.getenv("CHANNEL", "@IELTS_UlugbekDavlatov").strip()   # bo'sh bo'lsa, obuna so'ralmaydi
 SHARE = "⚔️ Do'stim bilan bellashish"
@@ -78,6 +84,10 @@ db.execute("CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY, user_id I
 for col in ("file_id", "name", "token", "seed"):            # eski bazaga yangi ustunlar
     if col not in [c[1] for c in db.execute("PRAGMA table_info(results)")]:
         db.execute(f"ALTER TABLE results ADD COLUMN {col} TEXT")
+db.execute("CREATE TABLE IF NOT EXISTS people(user_id INTEGER PRIMARY KEY, first_seen INTEGER, last_seen INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS events(user_id INTEGER, kind TEXT, created INTEGER)")
+db.execute("CREATE INDEX IF NOT EXISTS events_kind ON events(kind, user_id)")
+db.execute("INSERT OR IGNORE INTO people SELECT user_id, MIN(created), MAX(created) FROM results GROUP BY user_id")
 db.execute("CREATE TABLE IF NOT EXISTS shown(user_id INTEGER, message_id INTEGER, kind TEXT, "
            "PRIMARY KEY(user_id, message_id))")
 db.execute("CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, name TEXT)")
@@ -200,13 +210,14 @@ def duel_owner(token, uid):
 
 
 async def subscribed(bot, uid):
+    """True - a'zo, False - a'zo emas, None - tekshirib bo'lmadi (odam to'xtatilmaydi)."""
     if not CHANNEL:
-        return True
+        return None
     try:
         m = await call(lambda: bot.get_chat_member(CHANNEL, uid))
-    except TelegramAPIError as e:    # bot kanalda admin emas: odamlar to'xtab qolmasin
+    except TelegramAPIError as e:    # bot kanalda admin emas
         logging.error("Obuna tekshirilmadi. Botni %s kanaliga admin qiling: %s", CHANNEL, e)
-        return True
+        return None
     return m.status in ("creator", "administrator", "member") or bool(getattr(m, "is_member", False))
 
 
@@ -257,6 +268,125 @@ async def call(make):
     return await make()
 
 
+# ---------- statistika ----------
+def log_event(uid, kind):
+    db.execute("INSERT INTO events VALUES(?, ?, ?)", (uid, kind, int(time.time())))
+    db.commit()
+
+
+def happened(uid, kind):
+    return db.execute("SELECT 1 FROM events WHERE kind = ? AND user_id = ? LIMIT 1", (kind, uid)).fetchone()
+
+
+@dp.update.outer_middleware()
+async def track(handler, event, data):
+    user = data.get("event_from_user")
+    if user and (event.message or event.callback_query):
+        now = int(time.time())
+        db.execute("INSERT INTO people VALUES(?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET last_seen = excluded.last_seen",
+                   (user.id, now, now))
+        db.commit()
+    return await handler(event, data)
+
+
+async def stats_text(bot):
+    now = int(time.time())
+    day = now - 86400
+
+    def one(sql, *args):
+        return db.execute(sql, args).fetchone()[0] or 0
+
+    def did(kind):
+        n = one("SELECT COUNT(DISTINCT user_id) FROM events WHERE kind = ?", kind)
+        new = one("SELECT COUNT(DISTINCT user_id) FROM events WHERE kind = ? AND created > ?", kind, day)
+        return f"<b>{n}</b> (24 soatda: {new})"
+
+    def seen(seconds):
+        return one("SELECT COUNT(*) FROM people WHERE last_seen > ?", now - seconds)
+    if CHANNEL:
+        try:
+            members = await call(lambda: bot.get_chat_member_count(CHANNEL))
+        except TelegramAPIError:
+            members = "aniqlab bo'lmadi"
+        channel = f"\n\n📢 <b>Kanal</b>\nBot orqali ulandi: {did('joined')}\nKanaldagi jami a'zolar: <b>{members}</b>"
+    else:
+        channel = ""
+    return (
+        f"📊 <b>Statistika</b> · {datetime.now(TASHKENT):%d.%m.%Y %H:%M}\n\n"
+        f"👥 <b>Foydalanuvchilar</b>\n"
+        f"Jami: <b>{one('SELECT COUNT(*) FROM people')}</b> "
+        f"(24 soatda yangi: {one('SELECT COUNT(*) FROM people WHERE first_seen > ?', day)})\n"
+        f"Hozir faol (5 daqiqa): <b>{seen(300)}</b>\n"
+        f"Hozir test ishlayapti: <b>{len(sessions)}</b>\n"
+        f"24 soatda faol: <b>{seen(86400)}</b>\n"
+        f"7 kunda faol: <b>{seen(7 * 86400)}</b>\n\n"
+        f"🧠 <b>Test</b>\n"
+        f"Tugatganlar: <b>{one('SELECT COUNT(DISTINCT user_id) FROM results')}</b> kishi\n"
+        f"Jami ishlangan: <b>{one('SELECT COUNT(*) FROM results')}</b> marta "
+        f"(24 soatda: {one('SELECT COUNT(*) FROM results WHERE created > ?', day)})"
+        f"{channel}\n\n"
+        f"⚔️ <b>Do'stini taklif qilish</b>\n"
+        f"Taklif yubordi: {did('invite')}\n"
+        f"Taklif orqali keldi: {did('invited')}\n\n"
+        f"📱 <b>Story</b>\n"
+        f"Ulashishni bosdi: {did('story')}")
+
+
+STATS_KB = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="🔄 Yangilash", callback_data="stats")]])
+
+
+@dp.message(Command("id"))
+async def cmd_id(m: Message, bot: Bot):
+    await wipe(m)
+    await show(bot, m.from_user.id, "extra", lambda: bot.send_message(
+        m.from_user.id, f"Sizning ID raqamingiz: <code>{m.from_user.id}</code>", parse_mode="HTML"))
+
+
+@dp.message(Command("stats"), F.from_user.id.in_(ADMINS))
+async def cmd_stats(m: Message, bot: Bot):
+    await wipe(m)
+    text = await stats_text(bot)
+    await show(bot, m.from_user.id, "extra", lambda: bot.send_message(
+        m.from_user.id, text, parse_mode="HTML", reply_markup=STATS_KB))
+
+
+@dp.callback_query(F.data == "stats", F.from_user.id.in_(ADMINS))
+async def on_stats(c: CallbackQuery, bot: Bot):
+    await c.answer("Yangilandi")
+    text = await stats_text(bot)
+    try:
+        await call(lambda: bot.edit_message_text(text, chat_id=c.from_user.id, message_id=c.message.message_id,
+                                                 parse_mode="HTML", reply_markup=STATS_KB))
+    except TelegramAPIError:         # raqamlar o'zgarmagan
+        pass
+
+
+async def send_report(bot):
+    """Kuniga bir marta REPORT_HOUR dan keyin yuboradi; bot qayta ishga tushsa ham takrorlanmaydi."""
+    now = datetime.now(TASHKENT)
+    today = f"{now:%Y-%m-%d}"
+    row = db.execute("SELECT value FROM settings WHERE key = 'report'").fetchone()
+    if not ADMINS or now.hour < REPORT_HOUR or (row and row[0] == today):
+        return
+    db.execute("INSERT OR REPLACE INTO settings VALUES('report', ?)", (today,))
+    db.commit()
+    text = await stats_text(bot)
+    for admin in ADMINS:
+        try:
+            await call(lambda: bot.send_message(admin, text, parse_mode="HTML", reply_markup=STATS_KB))
+        except TelegramAPIError as e:
+            logging.warning("hisobot yuborilmadi (%s): %s", admin, e)
+
+
+async def report_loop(bot):
+    while True:
+        try:
+            await send_report(bot)
+        except Exception:
+            logging.exception("hisobotda xato")
+        await asyncio.sleep(60)
+
+
 @dp.message(CommandStart())
 async def cmd_start(m: Message, bot: Bot, command: CommandObject):
     uid = m.from_user.id
@@ -271,6 +401,8 @@ async def cmd_start(m: Message, bot: Bot, command: CommandObject):
     await send_home(bot, uid)
     await wipe(m)
     if owner:
+        log_event(uid, "invited")
+        log_event(owner[0], "invite")    # do'sti keldi, demak taklif aniq yuborilgan
         kb = InlineKeyboardMarkup(inline_keyboard=[[Btn(text="⚔️ Bellashuvni boshlash", callback_data=f"go:{token}")]])
         await show(bot, uid, "temp", lambda: bot.send_message(uid, (
             f"⚔️ <b>{html.escape(owner[1] or DEFAULT_NAME)} sizni bellashuvga chaqirdi!</b>\n\n"
@@ -289,7 +421,12 @@ async def show_info(bot, uid):
 
 async def request_test(bot, uid, token):
     """Obuna va ismni tekshirib, testni boshlaydi."""
-    if not await subscribed(bot, uid):
+    member = await subscribed(bot, uid)
+    if member and happened(uid, "gate") and not happened(uid, "joined"):
+        log_event(uid, "joined")     # bot so'ragandan keyin kanalga qo'shildi
+    if member is False:
+        if not happened(uid, "gate"):
+            log_event(uid, "gate")
         waiting_name.pop(uid, None)
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [Btn(text="📢 Kanalga obuna bo'lish", url=f"https://t.me/{CHANNEL.lstrip('@')}")],
@@ -333,7 +470,7 @@ async def on_go(c: CallbackQuery, bot: Bot):
     if uid in sessions:
         await c.answer("Test ketyapti.")
         return
-    if action == "sub" and not await subscribed(bot, uid):
+    if action == "sub" and await subscribed(bot, uid) is False:
         await c.answer("Hali obuna bo'lmagansiz. Avval kanalga a'zo bo'ling.", show_alert=True)
         return
     await c.answer()
@@ -521,6 +658,12 @@ async def on_share(q: InlineQuery, bot: Bot):
     await q.answer(items, cache_time=0, is_personal=True, button=button)
 
 
+@dp.chosen_inline_result()
+async def on_sent(r: ChosenInlineResult):
+    """Taklif yuborildi. Telegram buni BotFather'da Inline Feedback yoqilgandagina xabar qiladi."""
+    log_event(r.from_user.id, "invite")
+
+
 @dp.callback_query(F.data.startswith("fw:"))
 async def on_forward(c: CallbackQuery, bot: Bot):
     """Inline Mode o'chiq bo'lganda: tayyor xabar, uni do'stga uzatish kerak."""
@@ -551,6 +694,7 @@ async def on_story(c: CallbackQuery, bot: Bot):
     await c.answer()
     row = story_row("id = ? AND user_id = ?", (int(c.data[3:]), c.from_user.id))
     if row:
+        log_event(c.from_user.id, "story")
         photo = BufferedInputFile(await story_image(bot, row), "story.png")
         await show(bot, c.from_user.id, "extra", lambda: bot.send_photo(
             c.from_user.id, photo, caption="📱 Rasmni saqlab, Telegram yoki Instagram storyga qo'ying."))
@@ -571,6 +715,7 @@ document.getElementById("b").onclick = () => {
   try {
     if (!w || !w.isVersionAtLeast("7.8")) throw 0;
     w.shareToStory(new URL("__IMG__", location.href).href, {text: __TEXT__});
+    navigator.sendBeacon(location.pathname + "/shared");
   } catch (e) {
     p.textContent = "Bu qurilmada ochilmadi. Rasmni bosib turib saqlang va storyga o'zingiz qo'ying.";
   }
@@ -587,6 +732,14 @@ async def web_page(r):
     return web.Response(text=page, content_type="text/html")
 
 
+async def web_shared(r):
+    row = db.execute("SELECT user_id FROM results WHERE token = ?", (r.match_info["token"],)).fetchone()
+    if not row:
+        raise web.HTTPNotFound()
+    log_event(row[0], "story")
+    return web.Response(status=204)
+
+
 async def web_image(r):
     row = story_row("token = ?", (r.match_info["token"],))
     if not row:
@@ -598,7 +751,8 @@ async def web_image(r):
 async def start_web(bot, port):
     app = web.Application()
     app["bot"] = bot
-    app.add_routes([web.get(r"/s/{token:[\w-]+}.png", web_image), web.get(r"/s/{token:[\w-]+}", web_page)])
+    app.add_routes([web.get(r"/s/{token:[\w-]+}.png", web_image), web.get(r"/s/{token:[\w-]+}", web_page),
+                    web.post(r"/s/{token:[\w-]+}/shared", web_shared)])
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", port).start()
@@ -615,6 +769,20 @@ async def other(m: Message, bot: Bot):
         await send_home(bot, m.from_user.id)
 
 
+async def reconnect(make_request, bot, method):
+    """Telegram'ga ulanib bo'lmasa, 5 martagacha qayta urinadi.
+    Faqat ulanish xatosida: so'rov yetib bormagan, demak xabar ikki marta ketmaydi."""
+    for wait in (0.5, 1, 2, 4):
+        try:
+            return await make_request(bot, method)
+        except TelegramNetworkError as e:
+            if "ClientConnectorError" not in str(e):
+                raise
+            logging.warning("Telegram'ga ulanmadi, %s soniyadan keyin qayta: %s", wait, type(method).__name__)
+            await asyncio.sleep(wait)
+    return await make_request(bot, method)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     token = os.getenv("BOT_TOKEN")
@@ -622,16 +790,26 @@ async def main():
         raise SystemExit("BOT_TOKEN sozlanmagan")
     dp.message.filter(F.chat.type == "private")
     bot = Bot(token)
+    bot.session.middleware(reconnect)
     if CHANNEL:
         try:
             await bot.get_chat_member(CHANNEL, bot.id)
             logging.info("Obuna tekshiruvi: %s", CHANNEL)
         except TelegramAPIError as e:
             logging.error("Obuna tekshiruvi ISHLAMAYDI. Botni %s kanaliga admin qiling: %s", CHANNEL, e)
+    for admin in ADMINS:
+        try:
+            await bot.set_my_commands([BotCommand(command="stats", description="📊 Statistika")],
+                                      scope=BotCommandScopeChat(chat_id=admin))
+        except TelegramAPIError as e:
+            logging.warning("admin menyusi: %s", e)
+    logging.info("Statistika adminlari: %s", len(ADMINS))
+    reports = asyncio.create_task(report_loop(bot))
     runner = await start_web(bot, int(os.getenv("PORT", "8080")))
     try:
         await dp.start_polling(bot)
     finally:
+        reports.cancel()
         await runner.cleanup()
 
 
